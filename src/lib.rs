@@ -8,55 +8,6 @@ use serde::{Deserialize, Serialize};
 pub mod product;
 pub mod shopify;
 
-#[derive(Debug, Hash, Eq, PartialEq, Clone)]
-pub enum BarcodeWrapper {
-    Gtin(Gtin),
-    String(String),
-}
-
-impl From<Gtin> for BarcodeWrapper {
-    fn from(value: Gtin) -> Self {
-        Self::Gtin(value)
-    }
-}
-
-impl From<String> for BarcodeWrapper {
-    fn from(value: String) -> Self {
-        if let Ok(g) = Gtin::new(&value) {
-            return BarcodeWrapper::Gtin(g);
-        }
-        BarcodeWrapper::String(value)
-    }
-}
-
-impl<'de> Deserialize<'de> for BarcodeWrapper {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        Ok(BarcodeWrapper::from(s))
-    }
-}
-
-impl std::fmt::Display for BarcodeWrapper {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Gtin(g) => write!(f, "{g}"),
-            Self::String(s) => write!(f, "{s}"),
-        }
-    }
-}
-
-impl Serialize for BarcodeWrapper {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.to_string())
-    }
-}
-
 pub trait UpdateListingTarget {
     fn update(
         &self,
