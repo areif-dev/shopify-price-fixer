@@ -2,8 +2,7 @@ use std::path::PathBuf;
 
 use abc_product::AbcProduct;
 use clap::ValueEnum;
-use gtin::Gtin;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 pub mod product;
 pub mod shopify;

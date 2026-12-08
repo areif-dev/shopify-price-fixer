@@ -16,4 +16,5 @@ csv = "1.3.0"
 rust_decimal = "1.39.0"
 gtin = { git = "https://codeberg.org/areif-dev/gtin", tag = "v1.1.0" }
 abc-product = { git = "https://github.com/areif-dev/abc-product", tag = "v2.0.1" }
+bigdecimal = { version = "0.4.11", features = ["serde-json"] }
 uuid = { version = "1.29.2", features = ["serde", "v4"] }

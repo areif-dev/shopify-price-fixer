@@ -30,7 +30,7 @@ pub struct IdentifierMatches {
 ///
 /// # Example
 /// ```
-/// use shopify_price_fixer::BarcodeWrapper;
+/// use abc_product::BarcodeWrapper;
 /// use shopify_price_fixer::product::parse_identifiers;
 ///
 /// let identifiers = parse_identifiers("0123456789012\n\n  ABC-123  \n");
@@ -64,8 +64,8 @@ pub fn parse_identifiers(text: &str) -> HashSet<BarcodeWrapper> {
 /// ```
 /// use std::collections::HashSet;
 ///
-/// use abc_product::{AbcProductBuilder, AbcProductsBySku};
-/// use shopify_price_fixer::BarcodeWrapper;
+/// use abc_product::{AbcProductBuilder, AbcProductsBySku, products_by_barcode_wrapper};
+/// use abc_product::BarcodeWrapper;
 /// use shopify_price_fixer::product::match_identifiers;
 ///
 /// let product = AbcProductBuilder::new()
@@ -77,7 +77,8 @@ pub fn parse_identifiers(text: &str) -> HashSet<BarcodeWrapper> {
 ///     .with_sale_gl(1)
 ///     .build()
 ///     .unwrap();
-/// let abc_products: AbcProductsBySku = [(product.sku(), product)].into();
+/// let abc_products_by_sku: AbcProductsBySku = [(product.sku(), product)].into();
+/// let abc_products = products_by_barcode_wrapper(&abc_products_by_sku);
 /// let identifiers = HashSet::from([BarcodeWrapper::from("ABC-123".to_string())]);
 ///
 /// let result = match_identifiers(&abc_products, &identifiers);
@@ -137,7 +138,7 @@ pub fn map_upcs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use abc_product::AbcProductBuilder;
+    use abc_product::{AbcProductBuilder, AbcProductsBySku, products_by_barcode_wrapper};
 
     fn gtin(code: &str) -> Gtin {
         Gtin::nonstrict_new(code)
@@ -163,8 +164,8 @@ mod tests {
 
         assert_eq!(identifiers.len(), 3);
         assert!(identifiers.contains(&BarcodeWrapper::Gtin(upc)));
-        assert!(identifiers.contains(&BarcodeWrapper::String("ABC-123".to_string())));
-        assert!(identifiers.contains(&BarcodeWrapper::String("12345".to_string())));
+        assert!(identifiers.contains(&BarcodeWrapper::Sku("ABC-123".to_string())));
+        assert!(identifiers.contains(&BarcodeWrapper::Sku("12345".to_string())));
     }
 
     #[test]
@@ -172,7 +173,9 @@ mod tests {
         let upc = gtin("0123456789012");
         let first = product("SKU-1", vec![upc]);
         let second = product("SKU-2", vec![]);
-        let abc_products: AbcProductsBySku = [(first.sku(), first), (second.sku(), second)].into();
+        let abc_products_by_sku: AbcProductsBySku =
+            [(first.sku(), first), (second.sku(), second)].into();
+        let abc_products = products_by_barcode_wrapper(&abc_products_by_sku);
         let identifiers = HashSet::from([
             BarcodeWrapper::Gtin(upc),
             BarcodeWrapper::from("SKU-2".to_string()),
@@ -193,7 +196,8 @@ mod tests {
     fn collapses_gtin_and_sku_matches_for_the_same_product() {
         let upc = gtin("0123456789012");
         let first = product("SKU-1", vec![upc]);
-        let abc_products: AbcProductsBySku = [(first.sku(), first)].into();
+        let abc_products_by_sku: AbcProductsBySku = [(first.sku(), first)].into();
+        let abc_products = products_by_barcode_wrapper(&abc_products_by_sku);
         let identifiers = HashSet::from([
             BarcodeWrapper::Gtin(upc),
             BarcodeWrapper::from("SKU-1".to_string()),
@@ -210,7 +214,9 @@ mod tests {
         let upc = gtin("0123456789012");
         let first = product("SKU-1", vec![upc]);
         let second = product("SKU-2", vec![upc]);
-        let abc_products: AbcProductsBySku = [(first.sku(), first), (second.sku(), second)].into();
+        let abc_products_by_sku: AbcProductsBySku =
+            [(first.sku(), first), (second.sku(), second)].into();
+        let abc_products = products_by_barcode_wrapper(&abc_products_by_sku);
         let identifiers = HashSet::from([BarcodeWrapper::Gtin(upc)]);
 
         let result = match_identifiers(&abc_products, &identifiers);
@@ -218,29 +224,30 @@ mod tests {
         assert!(result.matched.is_empty());
         assert!(result.missing.is_empty());
         assert_eq!(result.duplicates.len(), 1);
-        let products = result.duplicates.get(&upc).unwrap();
+        let products = result.duplicates.get(&BarcodeWrapper::Gtin(upc)).unwrap();
         assert_eq!(products.len(), 2);
-        assert!(products.contains_key("SKU-1"));
-        assert!(products.contains_key("SKU-2"));
+        assert!(products.iter().any(|product| product.sku() == "SKU-1"));
+        assert!(products.iter().any(|product| product.sku() == "SKU-2"));
     }
 
     #[test]
     fn deduplicates_products_in_ambiguous_gtin_reports() {
         let upc = gtin("0123456789012");
         let products = ["SKU-1", "SKU-2", "SKU-3"].map(|sku| product(sku, vec![upc]));
-        let abc_products: AbcProductsBySku = products
+        let abc_products_by_sku: AbcProductsBySku = products
             .into_iter()
             .map(|product| (product.sku(), product))
             .collect();
+        let abc_products = products_by_barcode_wrapper(&abc_products_by_sku);
         let identifiers = HashSet::from([BarcodeWrapper::Gtin(upc)]);
 
         let result = match_identifiers(&abc_products, &identifiers);
 
         assert_eq!(result.duplicates.len(), 1);
-        let products = result.duplicates.get(&upc).unwrap();
+        let products = result.duplicates.get(&BarcodeWrapper::Gtin(upc)).unwrap();
         assert_eq!(products.len(), 3);
         for sku in ["SKU-1", "SKU-2", "SKU-3"] {
-            assert!(products.contains_key(sku));
+            assert!(products.iter().any(|product| product.sku() == sku));
         }
     }
 }

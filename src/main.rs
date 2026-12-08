@@ -3,11 +3,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use abc_product::{AbcProduct, BarcodeWrapper, products_by_barcode_wrapper};
-use chrono::format::Item;
 use clap::Parser;
-use shopify_price_fixer::product::{IdentifierMatches, match_identifiers, parse_identifiers};
-use shopify_price_fixer::shopify::{ShopifyController, ShopifyProductVariant};
-use shopify_price_fixer::{self as fixer, BarcodeWrapper, Config, UpdateListingTarget};
+use shopify_price_fixer::product::{match_identifiers, parse_identifiers};
+use shopify_price_fixer::shopify::ShopifyController;
+use shopify_price_fixer::{self as fixer, Config, UpdateListingTarget};
 
 /// Reads export identifiers from a newline-separated file.
 ///
@@ -27,6 +26,24 @@ fn fetch_export_identifiers(file: &PathBuf) -> Result<HashSet<BarcodeWrapper>, s
     Ok(parse_identifiers(&text))
 }
 
+/// Synchronizes ABC products to their matching Shopify listings.
+///
+/// ABC is the source of truth, so a matched Shopify variant is updated when its
+/// inventory quantity, list price, unit cost, or weight differs from ABC.
+/// Products without a matching Shopify listing are returned instead of updated.
+///
+/// # Arguments
+/// * `config` - The Shopify API configuration.
+/// * `sync_products` - ABC products keyed by SKU, usually the identifiers that
+///   matched the requested export list.
+///
+/// # Returns
+/// The barcodes of ABC products that could not be matched to a Shopify variant.
+///
+/// # Errors
+/// Returns a message if the Shopify catalog cannot be fetched or an update
+/// request fails wholesale. Individual mutation rejections are reported to
+/// stderr and do not abort the remaining updates.
 async fn handle_shopify_target(
     config: &Config,
     sync_products: impl IntoIterator<Item = (String, AbcProduct)>,
@@ -41,20 +58,28 @@ async fn handle_shopify_target(
     shopify_controller.fetch_products("").await?;
 
     let mut missing = HashSet::new();
+    let mut outdated = Vec::new();
     for (sku, abc_product) in sync_products.into_iter() {
         let wrapper = match abc_product.upcs().last() {
             Some(g) => BarcodeWrapper::from(g),
             None => BarcodeWrapper::from(sku),
         };
-        let Some((shopify_product, product_variant)) =
-            shopify_controller.products_by_barcode.get(&wrapper)
+        let Some((_, shopify_variant)) = shopify_controller.products_by_barcode.get(&wrapper)
         else {
             missing.insert(wrapper);
             continue;
         };
+
+        if !shopify_variant.matches_abc_product(&abc_product) {
+            outdated.push(abc_product);
+        }
     }
 
-    Ok(())
+    for (product, reason) in shopify_controller.update(&outdated).await? {
+        eprintln!("FAILED TO UPDATE {}: {reason}", product.sku());
+    }
+
+    Ok(missing)
 }
 
 #[tokio::main]
@@ -75,7 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let abc_products = AbcProduct::from_db_export(&item_data_path, &posted_data_path)?;
     let export_identifiers = fetch_export_identifiers(&cli.export_identifiers)?;
-    let abc_products_by_barcode_wrapper = products_by_barcode_wrapper(abc_products);
+    let abc_products_by_barcode_wrapper = products_by_barcode_wrapper(&abc_products);
     let matches = match_identifiers(&abc_products_by_barcode_wrapper, &export_identifiers);
 
     let logs_dir = parent_dir.join("logs");
@@ -106,8 +131,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let acceptable_products = matches.matched;
 
-    match cli.target {
-        shopify_price_fixer::ExportTargetOption::Shopify => {}
+    if let fixer::ExportTargetOption::Shopify = cli.target {
+        let config = Config::read()?;
+        let missing = handle_shopify_target(&config, acceptable_products).await?;
+        if !missing.is_empty() {
+            let contents: String = missing
+                .iter()
+                .map(|identifier| format!("{identifier}\n"))
+                .collect();
+            fs::write(logs_dir.join("missing-shopify-listings.txt"), contents)?;
+            for identifier in &missing {
+                eprintln!("NO SHOPIFY LISTING: {identifier}");
+            }
+        }
     }
 
     Ok(())

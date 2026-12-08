@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use abc_product::Mass;
 use abc_product::{AbcProduct, BarcodeWrapper};
+use bigdecimal::BigDecimal;
 use reqwest::Client;
-use rust_decimal::prelude::Signed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -72,6 +72,9 @@ query GetProductData($after: String, $query: String) {
               }
               inventoryItem {
                 id 
+                unitCost {
+                  amount
+                }
                 measurement {
                   weight {
                     value
@@ -267,15 +270,18 @@ pub struct ShopifyProductVariant {
     pub sku: Option<String>,
     pub barcodes: Vec<BarcodeWrapper>,
     pub mass: Option<Mass>,
+    pub cost: Option<BigDecimal>,
 }
 
 impl TryFrom<&serde_json::Value> for ShopifyProductVariant {
     type Error = String;
     fn try_from(value: &serde_json::Value) -> Result<Self, Self::Error> {
-        let weight_value: f64 = decode(value, "/inventoryItem/measurement/weight/value")
-            .map_err(|e| format!("Missing mass value: {e:?}"))?;
-        let weight_unit: String = decode(value, "/inventoryItem/measurement/weight/unit")
-            .map_err(|e| format!("Missing mass unit: {e:?}"))?;
+        let mass = decode::<f64>(value, "/inventoryItem/measurement/weight/value")
+            .ok()
+            .zip(decode::<String>(value, "/inventoryItem/measurement/weight/unit").ok())
+            .and_then(|(weight_value, weight_unit)| {
+                format!("{weight_value} {weight_unit}").parse().ok()
+            });
 
         let barcode_nodes = edge_nodes(value, "/barcodes/edges")?;
         let barcodes = barcode_nodes
@@ -290,8 +296,66 @@ impl TryFrom<&serde_json::Value> for ShopifyProductVariant {
             sku: decode(value, "/sku")?,
             inventory_item_id: decode(value, "/inventoryItem/id")?,
             barcodes,
-            mass: format!("{weight_value} {weight_unit}").parse().ok(),
+            mass,
+            cost: decode::<String>(value, "/inventoryItem/unitCost/amount")
+                .ok()
+                .and_then(|amount| amount.parse().ok()),
         })
+    }
+}
+
+/// The Shopify inventory quantity that matches an ABC product's stock.
+///
+/// ABC stock may be fractional or negative, while Shopify inventory quantities are
+/// non-negative whole units. Negative stock is treated as zero and fractional stock
+/// is rounded down.
+///
+/// # Arguments
+/// * `product` - The ABC product whose stock is converted.
+///
+/// # Returns
+/// The whole, non-negative quantity to store in Shopify.
+///
+/// # Example
+/// ```text
+/// stock = -3.7 => 0
+/// stock = 4.9  => 4
+/// stock = 7.0  => 7
+/// ```
+pub fn abc_stock_quantity(product: &AbcProduct) -> u64 {
+    product.stock().max(0.0).floor() as u64
+}
+
+impl ShopifyProductVariant {
+    /// Whether this Shopify variant already reflects the ABC source of truth.
+    ///
+    /// Compares inventory quantity, list price, unit cost, and weight. A missing
+    /// Shopify unit cost or an unparseable price counts as a mismatch so the value
+    /// is refreshed from ABC. Weight is only compared when ABC supplies one, since
+    /// the updater cannot clear a weight that ABC does not define.
+    ///
+    /// # Arguments
+    /// * `abc_product` - The ABC product to compare against.
+    ///
+    /// # Returns
+    /// [`true`] when every field ABC is responsible for already matches Shopify,
+    /// or [`false`] when the listing needs to be refreshed.
+    pub fn matches_abc_product(&self, abc_product: &AbcProduct) -> bool {
+        let expected_quantity = i64::try_from(abc_stock_quantity(abc_product)).unwrap_or(i64::MAX);
+        let quantity_matches = self.quantity_available == Some(expected_quantity);
+        let price_matches = self
+            .price
+            .parse::<BigDecimal>()
+            .is_ok_and(|price| price == abc_product.list());
+        let cost_matches = self
+            .cost
+            .as_ref()
+            .is_some_and(|cost| *cost == abc_product.cost());
+        let weight_matches = abc_product
+            .weight()
+            .is_none_or(|weight| self.mass == Some(weight));
+
+        quantity_matches && price_matches && cost_matches && weight_matches
     }
 }
 
@@ -395,11 +459,7 @@ impl ShopifyController {
         let mut matched: Vec<&AbcProduct> = Vec::new();
         let mut failures: Vec<FailedUpdate> = Vec::new();
         for product in products {
-            let stock_guard = if product.stock().is_negative() {
-                0
-            } else {
-                product.stock().floor() as u64
-            };
+            let stock_guard = abc_stock_quantity(product);
 
             let barcode: BarcodeWrapper = product
                 .upcs()
@@ -528,7 +588,7 @@ impl ShopifyController {
                 // ABC reports weight in pounds.
                 inventory_item["measurement"] = json!({
                     "weight": {
-                        "value": weight,
+                        "value": weight.as_pounds(),
                         "unit": "POUNDS",
                     }
                 });
@@ -623,63 +683,154 @@ impl UpdateListingTarget for ShopifyController {
 mod tests {
     use super::*;
     use crate::Config;
+    use abc_product::AbcProductBuilder;
 
-    #[tokio::test]
-    async fn test_update_inventory_quantities() {
-        let config = Config::read().unwrap();
-        let abc_products = abc_product::AbcProduct::from_db_export(
-            "/home/aj/store-sync/item.data",
-            "/home/aj/store-sync/item_posted.data",
-        )
-        .unwrap();
-        let mut controller = ShopifyController {
-            business_url: config.business_url,
-            api_version: config.api_version,
-            shopify_access_token: config.shopify_access_token,
-            products_by_barcode: HashMap::new(),
-            location_id: config.location_id,
-        };
-        controller
-            .fetch_products("status:active barcode:999999000088")
-            .await
-            .unwrap();
-        let fix_products = [abc_products.get("99900008").unwrap().clone()];
-        let failures = controller
-            .update_inventory_quantities(&fix_products)
-            .await
-            .unwrap();
-        assert!(failures.is_empty());
+    fn abc_product() -> AbcProduct {
+        AbcProductBuilder::new()
+            .with_sku("SKU-1")
+            .with_desc("Test product")
+            .with_list("1.50".parse().unwrap())
+            .with_cost("0.50".parse().unwrap())
+            .with_stock(1.0)
+            .with_weight(Mass::from_pounds(2.0))
+            .with_sale_gl(1)
+            .build()
+            .unwrap()
     }
 
-    #[tokio::test]
-    async fn test_update_product_weights_cost_list() {
-        let config = Config::read().unwrap();
-        let abc_products = abc_product::AbcProduct::from_db_export(
-            "/home/aj/store-sync/item.data",
-            "/home/aj/store-sync/item_posted.data",
-        )
-        .unwrap();
-        let mut controller = ShopifyController {
-            business_url: config.business_url,
-            api_version: config.api_version,
-            shopify_access_token: config.shopify_access_token,
-            products_by_barcode: HashMap::new(),
-            location_id: config.location_id,
+    fn shopify_variant() -> ShopifyProductVariant {
+        ShopifyProductVariant {
+            id: "gid://shopify/ProductVariant/1".to_string(),
+            price: "1.50".to_string(),
+            quantity_available: Some(1),
+            inventory_item_id: "gid://shopify/InventoryItem/1".to_string(),
+            sku: Some("SKU-1".to_string()),
+            barcodes: Vec::new(),
+            mass: Some(Mass::from_pounds(2.0)),
+            cost: Some("0.50".parse().unwrap()),
+        }
+    }
+
+    #[test]
+    fn matches_abc_product_accepts_equal_data() {
+        assert!(shopify_variant().matches_abc_product(&abc_product()));
+    }
+
+    #[test]
+    fn matches_abc_product_compares_decimal_values_not_scale() {
+        let mut variant = shopify_variant();
+        variant.price = "1.500".to_string();
+        variant.cost = Some("0.5".parse().unwrap());
+
+        assert!(variant.matches_abc_product(&abc_product()));
+    }
+
+    #[test]
+    fn matches_abc_product_detects_each_tracked_field() {
+        let product = abc_product();
+
+        let mut variant = shopify_variant();
+        variant.quantity_available = Some(2);
+        assert!(!variant.matches_abc_product(&product));
+
+        let mut variant = shopify_variant();
+        variant.price = "1.51".to_string();
+        assert!(!variant.matches_abc_product(&product));
+
+        let mut variant = shopify_variant();
+        variant.cost = Some("0.51".parse().unwrap());
+        assert!(!variant.matches_abc_product(&product));
+
+        let mut variant = shopify_variant();
+        variant.mass = Some(Mass::from_pounds(3.0));
+        assert!(!variant.matches_abc_product(&product));
+    }
+
+    #[test]
+    fn matches_abc_product_treats_missing_shopify_cost_as_mismatch() {
+        let mut variant = shopify_variant();
+        variant.cost = None;
+
+        assert!(!variant.matches_abc_product(&abc_product()));
+    }
+
+    #[test]
+    fn matches_abc_product_ignores_absent_abc_weight() {
+        let product = AbcProductBuilder::new()
+            .with_sku("SKU-1")
+            .with_desc("Test product")
+            .with_list("1.50".parse().unwrap())
+            .with_cost("0.50".parse().unwrap())
+            .with_stock(1.0)
+            .with_sale_gl(1)
+            .build()
+            .unwrap();
+
+        assert!(shopify_variant().matches_abc_product(&product));
+    }
+
+    #[test]
+    fn matches_abc_product_detects_missing_shopify_weight_when_abc_has_one() {
+        let mut variant = shopify_variant();
+        variant.mass = None;
+
+        assert!(!variant.matches_abc_product(&abc_product()));
+    }
+
+    #[test]
+    fn parses_optional_cost_and_weight_from_shopify_json() {
+        let value = json!({
+            "id": "gid://shopify/ProductVariant/1",
+            "price": "1.50",
+            "inventoryQuantity": 1,
+            "sku": "SKU-1",
+            "barcodes": {"edges": []},
+            "inventoryItem": {
+                "id": "gid://shopify/InventoryItem/1",
+                "unitCost": {"amount": "0.50"},
+                "measurement": {
+                    "weight": {"value": 2.0, "unit": "POUNDS"}
+                }
+            }
+        });
+
+        let variant = ShopifyProductVariant::try_from(&value).unwrap();
+
+        assert_eq!(variant.cost, Some("0.50".parse().unwrap()));
+        assert_eq!(variant.mass, Some(Mass::from_pounds(2.0)));
+
+        let mut without_inventory_measurements = value;
+        without_inventory_measurements["inventoryItem"]
+            .as_object_mut()
+            .unwrap()
+            .remove("unitCost");
+        without_inventory_measurements["inventoryItem"]
+            .as_object_mut()
+            .unwrap()
+            .remove("measurement");
+
+        let variant = ShopifyProductVariant::try_from(&without_inventory_measurements).unwrap();
+
+        assert_eq!(variant.cost, None);
+        assert_eq!(variant.mass, None);
+    }
+
+    #[test]
+    fn abc_stock_quantity_clamps_negative_and_floors_fractions() {
+        let with_stock = |stock| {
+            AbcProductBuilder::new()
+                .with_sku("SKU-1")
+                .with_desc("Test product")
+                .with_list("1.50".parse().unwrap())
+                .with_cost("0.50".parse().unwrap())
+                .with_stock(stock)
+                .with_sale_gl(1)
+                .build()
+                .unwrap()
         };
-        controller
-            .fetch_products("status:active barcode:999999000088")
-            .await
-            .unwrap();
-        let abc_product = abc_products.get("99900008").unwrap();
-        let fix_products = [abc_product.clone()];
-        let failures = controller
-            .update_product_weights_cost_list(&fix_products)
-            .await
-            .unwrap();
-        assert!(failures.is_empty());
-        controller
-            .fetch_products("status:active barcode:999999000088")
-            .await
-            .unwrap();
+
+        assert_eq!(abc_stock_quantity(&with_stock(-3.7)), 0);
+        assert_eq!(abc_stock_quantity(&with_stock(4.9)), 4);
+        assert_eq!(abc_stock_quantity(&with_stock(7.0)), 7);
     }
 }
