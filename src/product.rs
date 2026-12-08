@@ -1,9 +1,7 @@
-use abc_product::{AbcProduct, AbcProductsBySku};
+use abc_product::{AbcProduct, AbcProductsByBarcodeWrapper, BarcodeWrapper};
 use gtin::Gtin;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-
-use crate::BarcodeWrapper;
 
 /// ABC products that share a barcode, keyed by their primary SKU.
 pub type DuplicateProducts = HashMap<String, AbcProduct>;
@@ -16,7 +14,7 @@ pub struct IdentifierMatches {
     /// Identifiers that did not match any ABC product.
     pub missing: HashSet<BarcodeWrapper>,
     /// GTINs shared by multiple ABC products, keyed by GTIN and then primary SKU.
-    pub duplicate_gtins: HashMap<Gtin, HashMap<String, AbcProduct>>,
+    pub duplicates: HashMap<BarcodeWrapper, HashSet<AbcProduct>>,
 }
 
 /// Parses newline-separated export identifiers into [`BarcodeWrapper`]s.
@@ -86,33 +84,27 @@ pub fn parse_identifiers(text: &str) -> HashSet<BarcodeWrapper> {
 /// assert!(result.matched.contains_key("ABC-123"));
 /// ```
 pub fn match_identifiers(
-    abc_products: &AbcProductsBySku,
+    abc_products: &AbcProductsByBarcodeWrapper,
     identifiers: &HashSet<BarcodeWrapper>,
 ) -> IdentifierMatches {
-    let mut upc_map = map_upcs(abc_products);
     let mut matches = IdentifierMatches::default();
 
     for identifier in identifiers {
-        match identifier {
-            BarcodeWrapper::Gtin(gtin) => match upc_map.remove(gtin) {
-                None => {
-                    matches.missing.insert(identifier.clone());
-                }
-                Some((duplicates, _)) if !duplicates.is_empty() => {
-                    matches.duplicate_gtins.insert(*gtin, duplicates);
-                }
-                Some((_, product)) => {
-                    matches.matched.insert(product.sku(), product);
-                }
-            },
-            BarcodeWrapper::String(sku) => match abc_products.get(sku) {
-                Some(product) => {
-                    matches.matched.insert(product.sku(), product.clone());
+        match abc_products.get(identifier) {
+            Some(m) if m.len() > 1 => {
+                matches.duplicates.insert(identifier.clone(), m.clone());
+            }
+            Some(m) => match m.iter().next() {
+                Some(p) => {
+                    matches.matched.insert(p.sku(), p.clone());
                 }
                 None => {
                     matches.missing.insert(identifier.clone());
                 }
             },
+            None => {
+                matches.missing.insert(identifier.clone());
+            }
         }
     }
 
@@ -194,7 +186,7 @@ mod tests {
         assert!(result.matched.contains_key("SKU-1"));
         assert!(result.matched.contains_key("SKU-2"));
         assert_eq!(result.missing.len(), 2);
-        assert!(result.duplicate_gtins.is_empty());
+        assert!(result.duplicates.is_empty());
     }
 
     #[test]
@@ -225,8 +217,8 @@ mod tests {
 
         assert!(result.matched.is_empty());
         assert!(result.missing.is_empty());
-        assert_eq!(result.duplicate_gtins.len(), 1);
-        let products = result.duplicate_gtins.get(&upc).unwrap();
+        assert_eq!(result.duplicates.len(), 1);
+        let products = result.duplicates.get(&upc).unwrap();
         assert_eq!(products.len(), 2);
         assert!(products.contains_key("SKU-1"));
         assert!(products.contains_key("SKU-2"));
@@ -244,8 +236,8 @@ mod tests {
 
         let result = match_identifiers(&abc_products, &identifiers);
 
-        assert_eq!(result.duplicate_gtins.len(), 1);
-        let products = result.duplicate_gtins.get(&upc).unwrap();
+        assert_eq!(result.duplicates.len(), 1);
+        let products = result.duplicates.get(&upc).unwrap();
         assert_eq!(products.len(), 3);
         for sku in ["SKU-1", "SKU-2", "SKU-3"] {
             assert!(products.contains_key(sku));

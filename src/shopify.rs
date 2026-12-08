@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
-use abc_product::AbcProduct;
+use abc_product::Mass;
+use abc_product::{AbcProduct, BarcodeWrapper};
 use reqwest::Client;
 use rust_decimal::prelude::Signed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use simple_mass::Mass;
 use uuid::Uuid;
 
-use crate::{BarcodeWrapper, FailedUpdate, FailureReason, UpdateListingTarget};
+use crate::{FailedUpdate, FailureReason, UpdateListingTarget};
 
 const EXPORT_QUERY: &str = r#"
 query GetProductData($after: String, $query: String) {
@@ -296,11 +296,11 @@ impl TryFrom<&serde_json::Value> for ShopifyProductVariant {
 }
 
 pub struct ShopifyController {
-    business_url: String,
-    api_version: String,
-    shopify_access_token: String,
-    products_by_barcode: HashMap<BarcodeWrapper, (ShopifyProduct, ShopifyProductVariant)>,
-    location_id: String,
+    pub business_url: String,
+    pub api_version: String,
+    pub shopify_access_token: String,
+    pub products_by_barcode: HashMap<BarcodeWrapper, (ShopifyProduct, ShopifyProductVariant)>,
+    pub location_id: String,
 }
 
 impl ShopifyController {
@@ -610,9 +610,11 @@ impl UpdateListingTarget for ShopifyController {
             .iter()
             .map(|(product, _)| product.sku().clone())
             .collect();
-        failures.extend(pricing_failures.into_iter().filter(|(product, _)| {
-            reported.insert(product.sku().clone())
-        }));
+        failures.extend(
+            pricing_failures
+                .into_iter()
+                .filter(|(product, _)| reported.insert(product.sku().clone())),
+        );
         Ok(failures)
     }
 }
